@@ -1,0 +1,72 @@
+name: Verify released loader bytes and native bindings
+on:
+  push:
+    branches: [attest-locked-native-loaders]
+permissions:
+  contents: read
+jobs:
+  released-loaders:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: windows-11-arm
+            arch: arm64
+          - host: windows-2025
+            arch: x64
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 10
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6ac7c0f3ff8f5df244ab8e85e55fc991ab60d6da
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+      - name: Validate release integrity, unchanged package tree and real selection
+        shell: bash
+        run: |
+          set -eu
+          mkdir probe && cd probe
+          cat > check.cjs <<'EOF'
+          const assert = require('node:assert/strict');
+          const cp = require('node:child_process');
+          const [variant, arch, version, sri] = process.argv.slice(2);
+          assert.equal(require('./package-lock.json').packages['node_modules/rollup'].integrity, sri);
+          assert.equal(process.arch, arch);
+          assert.equal(process.platform, 'win32');
+          let probes = 0;
+          const spawn = cp.spawnSync;
+          cp.spawnSync = function (exe, args, ...rest) {
+            if (exe === process.execPath && args.some(a => a.includes('getReport'))) probes++;
+            return spawn.call(this, exe, args, ...rest);
+          };
+          assert.equal(require('rollup/package.json').version, version);
+          assert.equal(require('rollup/parseAst').parseAst('export default 42').body[0].type,'ExportDefaultDeclaration');
+          const binding = Object.keys(require.cache).filter(p => p.endsWith('.node'));
+          assert.equal(binding.length, 1);
+          assert.ok(binding[0].endsWith(`rollup.win32-${arch}-msvc.node`));
+          assert.equal(probes, variant === 'baseline' || arch === 'x64' ? 1 : 0);
+          console.log({version, sri, variant, arch, binding: binding[0], probes});
+          EOF
+          for version in 4.68.8 4.69.0; do
+            if [[ "$version" = "4.68.8" ]]; then
+              sri='sha512-IHx4DeeTGhoAPke6p1Wlg0JEQFyQoZQQjEe1iD+nhEERk7eoeHK9zyOpVJiGc54Z1MCgI96rN1tD7Ttub8XyPA=='
+            else
+              sri='sha512-EPuUg13X8CVxepomdqiQd4jepJXcXIoAqt3dJhJKzZwr6mI0MmWaK69GytKERYd/p719ZSTeMgDuQkixdyka3w=='
+            fi
+            mkdir "$version" && cd "$version"
+            cp ../check.cjs . && echo '{}' > package.json
+            npm install --ignore-scripts --no-audit --no-fund --save-exact "rollup@$version"
+            dst=node_modules/rollup/dist/native.js
+            echo "f4be1600637eba54dbb6ac90f36b6f0f3044aee66790e9ec754bda9534ceeb00 *$dst" | sha256sum -c
+            git show HEAD^:native.js | cmp - "$dst"
+            node check.cjs baseline '${{ matrix.arch }}' "$version" "$sri"
+            cp ../../native.js "$dst"
+            echo "7185c6c2a17d4cb28445b88346a0fbe8e124ef09ef9d842379c40ee20be68907 *$dst" | sha256sum -c
+            node check.cjs candidate '${{ matrix.arch }}' "$version" "$sri"
+            cd ..
+          done
