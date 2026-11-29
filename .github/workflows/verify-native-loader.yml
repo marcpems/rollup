@@ -1,0 +1,51 @@
+name: Verify deferred native loader
+on:
+  push:
+    branches: [verify-defer-windows-x64-abi]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  loader:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [windows-11-arm, windows-2025, ubuntu-latest]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 30
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6ac7c0f3ff8f5df244ab8e85e55fc991ab60d6da
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit && npm run prepare:patch
+      - run: npm run build:cjs
+      - name: Confirm the baseline reproduces and the candidate passes
+        run: |
+          sha256sum native.js dist/native.js
+          cmp native.js dist/native.js
+          git show HEAD^:native.js > dist/native.js
+          set +e
+          node node_modules/mocha/bin/mocha test/misc/misc.js --grep 'selects win32-arm64' > baseline.log 2>&1
+          status=$?
+          set -e
+          cat baseline.log
+          test "$status" = 1
+          grep -F '1 !== 0' baseline.log
+          cp native.js dist/native.js
+          node node_modules/mocha/bin/mocha test/misc/misc.js
+      - name: Bundle with the native binding
+        run: |
+          node -p "process.platform + '-' + process.arch"
+          echo 'console.log(21 * 2)' > probe.js
+          node dist/bin/rollup probe.js -f cjs -o result.cjs
+          test "$(node result.cjs | tr -d '\r')" = 42
+      - if: runner.os == 'Linux'
+        run: npm run lint && git diff --exit-code -- native.js test/misc/misc.js
